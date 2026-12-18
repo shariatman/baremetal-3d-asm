@@ -1,5 +1,5 @@
 ; =============================================================================
-; s3l_math.asm — Математика Fixed-Point (1024 = 1.0) и Flat Shading (x86-64)
+; s3l_math.asm — Математика Fixed-Point (1024 = 1.0) и SSE2 SIMD (x86-64)
 ; =============================================================================
 
 %define S3L_ONE         1024
@@ -44,19 +44,19 @@ s3l_cos:
     jmp s3l_sin
 
 ; -----------------------------------------------------------------------------
-; s3l_mat4_identity: Заполнение матрицы 4x4 единичной (RDI = ptr на 16 dword)
+; s3l_mat4_identity: Заполнение матрицы 4x4 единичной через SSE2 (RDI = mat4 ptr)
 ; -----------------------------------------------------------------------------
 s3l_mat4_identity:
-    xor eax, eax
-    mov rcx, 16
-    mov rsi, rdi
-    cld
-    rep stosd
+    pxor xmm0, xmm0
+    movdqu [rdi + 0],  xmm0
+    movdqu [rdi + 16], xmm0
+    movdqu [rdi + 32], xmm0
+    movdqu [rdi + 48], xmm0
 
-    mov dword [rsi + 0 * 4], S3L_ONE
-    mov dword [rsi + 5 * 4], S3L_ONE
-    mov dword [rsi + 10 * 4], S3L_ONE
-    mov dword [rsi + 15 * 4], S3L_ONE
+    mov dword [rdi + 0 * 4],  S3L_ONE
+    mov dword [rdi + 5 * 4],  S3L_ONE
+    mov dword [rdi + 10 * 4], S3L_ONE
+    mov dword [rdi + 15 * 4], S3L_ONE
     ret
 
 ; -----------------------------------------------------------------------------
@@ -176,149 +176,228 @@ s3l_mat4_rotate_x:
     ret
 
 ; -----------------------------------------------------------------------------
-; s3l_transform_vec3: Поворот 3D-точки матрицей без проекции (RDI=v_in, RSI=mat4, RDX=v_out)
+; s3l_transform_vec3: SSE2-поворот 3D-точки матрицей без проекции
+; Вход: RDI = v_in (3 dword), RSI = mat4 (16 dword), RDX = v_out (3 dword)
 ; -----------------------------------------------------------------------------
 s3l_transform_vec3:
-    movsxd r8, dword [rdi + 0]
-    movsxd r9, dword [rdi + 4]
-    movsxd r10, dword [rdi + 8]
+    movq xmm0, [rdi]                ; [x, y]
+    movd xmm1, [rdi + 8]            ; [z, 0]
+    punpcklqdq xmm0, xmm1           ; [x, y, z, 0] (4 dword)
+    packssdw xmm0, xmm0             ; [x, y, z, 0, x, y, z, 0] (8 word)
 
-    ; X
-    movsxd rax, dword [rsi + 0 * 4]
-    imul rax, r8
-    movsxd rcx, dword [rsi + 4 * 4]
-    imul rcx, r9
-    add rax, rcx
-    movsxd rcx, dword [rsi + 8 * 4]
-    imul rcx, r10
-    add rax, rcx
-    sar rax, S3L_SHIFT
-    add eax, [rsi + 12 * 4]
-    mov [rdx + 0], eax
+    movdqu xmm1, [rsi + 0]          ; row0: [m00, m01, m02, m03]
+    movdqu xmm2, [rsi + 16]         ; row1: [m10, m11, m12, m13]
+    movdqu xmm3, [rsi + 32]         ; row2: [m20, m21, m22, m23]
 
-    ; Y
-    movsxd rax, dword [rsi + 1 * 4]
-    imul rax, r8
-    movsxd rcx, dword [rsi + 5 * 4]
-    imul rcx, r9
-    add rax, rcx
-    movsxd rcx, dword [rsi + 9 * 4]
-    imul rcx, r10
-    add rax, rcx
-    sar rax, S3L_SHIFT
-    add eax, [rsi + 13 * 4]
-    mov [rdx + 4], eax
+    movdqa xmm4, xmm1
+    punpckldq xmm4, xmm2            ; [m00, m10, m01, m11]
+    movdqa xmm5, xmm3
+    pxor xmm6, xmm6
+    punpckldq xmm5, xmm6            ; [m20, 0,   m21, 0]
 
-    ; Z
-    movsxd rax, dword [rsi + 2 * 4]
-    imul rax, r8
-    movsxd rcx, dword [rsi + 6 * 4]
-    imul rcx, r9
-    add rax, rcx
-    movsxd rcx, dword [rsi + 10 * 4]
-    imul rcx, r10
-    add rax, rcx
-    sar rax, S3L_SHIFT
-    add eax, [rsi + 14 * 4]
-    mov [rdx + 8], eax
+    movdqa xmm1, xmm4
+    punpcklqdq xmm1, xmm5           ; XMM1 = [m00, m10, m20, 0] (col_x)
+    movdqa xmm2, xmm4
+    punpckhqdq xmm2, xmm5           ; XMM2 = [m01, m11, m21, 0] (col_y)
+
+    punpckhdq xmm3, xmm6            ; [m22, 0, m23, 0]
+    movdqu xmm4, [rsi + 0]
+    movdqu xmm5, [rsi + 16]
+    punpckhdq xmm4, xmm5            ; [m02, m12, m03, m13]
+    punpcklqdq xmm4, xmm3           ; XMM4 = [m02, m12, m22, 0] (col_z)
+
+    packssdw xmm1, xmm1             ; col_x в 16-bit
+    packssdw xmm2, xmm2             ; col_y в 16-bit
+    packssdw xmm4, xmm4             ; col_z в 16-bit
+
+    movdqa xmm3, xmm0
+    pmaddwd xmm3, xmm1              ; [x*m00 + y*m10, z*m20 + 0, ...]
+    pshufd xmm5, xmm3, 0x55
+    paddd xmm3, xmm5                ; X_rot
+
+    movdqa xmm1, xmm0
+    pmaddwd xmm1, xmm2              ; [x*m01 + y*m11, z*m21 + 0, ...]
+    pshufd xmm5, xmm1, 0x55
+    paddd xmm1, xmm5                ; Y_rot
+
+    pmaddwd xmm0, xmm4              ; [x*m02 + y*m12, z*m22 + 0, ...]
+    pshufd xmm5, xmm0, 0x55
+    paddd xmm0, xmm5                ; Z_rot
+
+    punpckldq xmm3, xmm1            ; [X_rot, Y_rot, ...]
+    punpcklqdq xmm3, xmm0           ; [X_rot, Y_rot, Z_rot, ...]
+    psrad xmm3, S3L_SHIFT           ; Сдвиг фиксированной точки >> 10
+
+    movdqu xmm6, [rsi + 48]         ; Вектор переноса [tx, ty, tz, tw]
+    paddd xmm3, xmm6                ; Прибавляем перенос!
+
+    movq [rdx], xmm3                ; Сохраняем X, Y
+    pshufd xmm3, xmm3, 0xAA
+    movd [rdx + 8], xmm3            ; Сохраняем Z
     ret
 
 ; -----------------------------------------------------------------------------
-; s3l_transform_project: Умножение точки на матрицу + проекция на экран
+; s3l_transform_project: SSE2-трансформация и проекция одной точки
+; Вход: RDI = v_in, RSI = mat4, RDX = v_out -> EAX = 1 (видима) или 0 (отсечена)
 ; -----------------------------------------------------------------------------
 s3l_transform_project:
-    push rbx
-    push r12
-    push r13
-    push r14
+    sub rsp, 16
+    push rdx
+    mov rdx, rsp
+    add rdx, 8
+    call s3l_transform_vec3
+    pop rdx
 
-    mov r14, rdx
+    movsxd r8,  dword [rsp + 0]     ; X_cam
+    movsxd r9,  dword [rsp + 4]     ; Y_cam
+    movsxd r10, dword [rsp + 8]     ; Z_cam
+    add rsp, 16
 
-    movsxd r8, dword [rdi + 0]
-    movsxd r9, dword [rdi + 4]
-    movsxd r10, dword [rdi + 8]
-
-    ; X_cam
-    movsxd rax, dword [rsi + 0 * 4]
-    imul rax, r8
-    movsxd rcx, dword [rsi + 4 * 4]
-    imul rcx, r9
-    add rax, rcx
-    movsxd rcx, dword [rsi + 8 * 4]
-    imul rcx, r10
-    add rax, rcx
-    sar rax, S3L_SHIFT
-    movsxd rcx, dword [rsi + 12 * 4]
-    add rax, rcx
-    mov r11, rax
-
-    ; Y_cam
-    movsxd rax, dword [rsi + 1 * 4]
-    imul rax, r8
-    movsxd rcx, dword [rsi + 5 * 4]
-    imul rcx, r9
-    add rax, rcx
-    movsxd rcx, dword [rsi + 9 * 4]
-    imul rcx, r10
-    add rax, rcx
-    sar rax, S3L_SHIFT
-    movsxd rcx, dword [rsi + 13 * 4]
-    add rax, rcx
-    mov r12, rax
-
-    ; Z_cam
-    movsxd rax, dword [rsi + 2 * 4]
-    imul rax, r8
-    movsxd rcx, dword [rsi + 6 * 4]
-    imul rcx, r9
-    add rax, rcx
-    movsxd rcx, dword [rsi + 10 * 4]
-    imul rcx, r10
-    add rax, rcx
-    sar rax, S3L_SHIFT
-    movsxd rcx, dword [rsi + 14 * 4]
-    add rax, rcx
-    mov r13, rax
-
-    cmp r13, 32
+    cmp r10, 32
     jle .clipped
 
-    ; scr_x = (X_cam * FOV) / Z_cam + scr_w / 2
-    mov rax, r11
+    mov rax, r8
     imul rax, S3L_FOV
     cqo
-    idiv r13
+    idiv r10
     mov rcx, [rel scr_w]
     shr rcx, 1
     add rax, rcx
-    mov [r14 + 0], eax
+    mov [rdx + 0], eax
 
-    ; scr_y = scr_h / 2 - (Y_cam * FOV) / Z_cam
-    mov rax, r12
+    mov rax, r9
     imul rax, S3L_FOV
     cqo
-    idiv r13
+    idiv r10
     mov rcx, [rel scr_h]
     shr rcx, 1
     sub rcx, rax
-    mov [r14 + 4], ecx
+    mov [rdx + 4], ecx
 
-    ; z_depth
-    mov [r14 + 8], r13d
-
+    mov [rdx + 8], r10d
     mov eax, 1
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
     ret
 
 .clipped:
     xor eax, eax
+    ret
+
+; -----------------------------------------------------------------------------
+; s3l_transform_project_batch: Сверхбыстрая SSE2-проекция массива вершин меша
+; Вход: RDI = verts_in (N*12b), RSI = mat4, RDX = proj_out (N*12b), RCX = count
+; -----------------------------------------------------------------------------
+s3l_transform_project_batch:
+    test rcx, rcx
+    jz .done
+
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12, rdi
+    mov r13, rdx
+    mov r14, rcx
+
+    mov r15, [rel scr_w]
+    shr r15, 1
+    mov rbx, [rel scr_h]
+    shr rbx, 1
+
+    movdqu xmm1, [rsi + 0]
+    movdqu xmm2, [rsi + 16]
+    movdqu xmm3, [rsi + 32]
+    pxor xmm0, xmm0
+
+    movdqa xmm4, xmm1
+    punpckldq xmm4, xmm2
+    movdqa xmm5, xmm3
+    punpckldq xmm5, xmm0
+
+    movdqa xmm6, xmm4
+    punpcklqdq xmm6, xmm5
+    movdqa xmm7, xmm4
+    punpckhqdq xmm7, xmm5
+
+    packssdw xmm6, xmm6
+    packssdw xmm7, xmm7
+
+    punpckhdq xmm3, xmm0
+    movdqu xmm4, [rsi + 0]
+    movdqu xmm5, [rsi + 16]
+    punpckhdq xmm4, xmm5
+    punpcklqdq xmm4, xmm3
+    packssdw xmm4, xmm4
+
+    movdqu xmm5, [rsi + 48]
+
+.batch_loop:
+    movq xmm0, [r12]
+    movd xmm1, [r12 + 8]
+    punpcklqdq xmm0, xmm1
+    packssdw xmm0, xmm0
+
+    movdqa xmm1, xmm0
+    pmaddwd xmm1, xmm6
+    pshufd xmm2, xmm1, 0x55
+    paddd xmm1, xmm2
+
+    movdqa xmm2, xmm0
+    pmaddwd xmm2, xmm7
+    pshufd xmm3, xmm2, 0x55
+    paddd xmm2, xmm3
+
+    pmaddwd xmm0, xmm4
+    pshufd xmm3, xmm0, 0x55
+    paddd xmm0, xmm3
+
+    punpckldq xmm1, xmm2
+    punpcklqdq xmm1, xmm0
+    psrad xmm1, S3L_SHIFT
+    paddd xmm1, xmm5
+
+    movd r8d, xmm1
+    movsxd r8, r8d
+    pshufd xmm2, xmm1, 0x55
+    movd r9d, xmm2
+    movsxd r9, r9d
+    pshufd xmm3, xmm1, 0xAA
+    movd r10d, xmm3
+    movsxd r10, r10d
+
+    cmp r10, 32
+    jle .next_vert
+
+    mov rax, r8
+    imul rax, S3L_FOV
+    cqo
+    idiv r10
+    add rax, r15
+    mov [r13 + 0], eax
+
+    mov rax, r9
+    imul rax, S3L_FOV
+    cqo
+    idiv r10
+    mov rcx, rbx
+    sub rcx, rax
+    mov [r13 + 4], ecx
+
+    mov [r13 + 8], r10d
+
+.next_vert:
+    add r12, 12
+    add r13, 12
+    dec r14
+    jnz .batch_loop
+
+    pop r15
     pop r14
     pop r13
     pop r12
     pop rbx
+.done:
     ret
 
 ; -----------------------------------------------------------------------------

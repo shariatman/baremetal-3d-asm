@@ -43,25 +43,14 @@ main_loop:
     lea rdx, [rel mat_ry]
     call s3l_mat4_mul
 
-    ; Сдвиг модели от камеры по оси Z (4.2 единицы = 4300)
     mov dword [rel mat_mvp + 14 * 4], 4300
 
-    ; 3. Проекция всех вершин модели (MODEL_VERT_COUNT)
-    xor rbx, rbx
-.project_loop:
-    mov rax, rbx
-    imul rax, 12
-
+    ; 3. Пакетная SSE2-проекция всех вершин модели за один вызов!
     lea rdi, [rel model_verts]
-    add rdi, rax
     lea rsi, [rel mat_mvp]
     lea rdx, [rel proj_verts]
-    add rdx, rax
-    call s3l_transform_project
-
-    inc rbx
-    cmp rbx, MODEL_VERT_COUNT
-    jl .project_loop
+    mov rcx, MODEL_VERT_COUNT
+    call s3l_transform_project_batch
 
     ; 4. Отрисовка всех треугольников модели (MODEL_FACE_COUNT)
     xor rbx, rbx
@@ -69,20 +58,17 @@ main_loop:
     mov rax, rbx
     imul rax, 12
 
-    ; Расчёт освещения по предвычисленной нормали треугольника
     lea rdi, [rel model_normals]
     add rdi, rax
     lea rsi, [rel mat_mvp]
     lea rdx, [rel light_dir]
-    call s3l_calc_normal_light  ; EAX = яркость 56..256
+    call s3l_calc_normal_light
 
-    ; Применяем яркость к цвету модели (например, золотисто-оранжевый или бирюзовый)
     mov edi, [rel model_color]
     mov esi, eax
     call s3l_shade_color
-    mov ecx, eax                ; ECX = затенённый цвет
+    mov ecx, eax
 
-    ; Берём 3 индекса вершин треугольника
     mov rax, rbx
     imul rax, 12
     lea r8, [rel model_indices]
@@ -149,7 +135,7 @@ main_loop:
     mov ecx, 0x00FFCC00
     call draw_uint
 
-    ; 6. Вывод кадра и обновление углов
+    ; 6. Вывод кадра, обновление углов и ограничение ~60 FPS для QEMU
     call gfx_flip
 
     mov eax, [rel angle_x]
@@ -161,6 +147,10 @@ main_loop:
     add eax, 4
     and eax, 1023
     mov [rel angle_y], eax
+
+    mov rcx, DELAY
+    mov rax, 16666
+    call [b_system]
 
     jmp main_loop
 
@@ -187,7 +177,7 @@ calibrate_tsc:
 
 align 16
 light_dir:      dd 350, 500, -820
-model_color:    dd 0x002EC4B6   ; Бирюзовый (можно поменять на 0x00FF9F1C — золотой)
+model_color:    dd 0x002EC4B6
 
 mat_rx:         times 16 dd 0
 mat_ry:         times 16 dd 0
@@ -201,8 +191,6 @@ frame_count:    dq 0
 current_fps:    dq 0
 str_fps:        db "FPS:", 0
 str_tris:       db "TRIS:", 0
-
-; Подключаем сгенерированную модель и модули движка
 
 %include "s3l_math.asm"
 %include "s3l_raster.asm"

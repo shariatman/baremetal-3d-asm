@@ -43,49 +43,37 @@ main_loop:
 
     mov dword [rel mat_mvp + 14 * 4], 4096
 
-    ; 3. Проекция всех 8 вершин на экран
-    xor rbx, rbx
-.project_loop:
-    mov rax, rbx
-    imul rax, 12
+    ; 3. Пакетная SSE2-проекция всех 8 вершин за один вызов!
     lea rdi, [rel cube_verts]
-    add rdi, rax
     lea rsi, [rel mat_mvp]
     lea rdx, [rel proj_verts]
-    add rdx, rax
-    call s3l_transform_project
+    mov rcx, 8
+    call s3l_transform_project_batch
 
-    inc rbx
-    cmp rbx, 8
-    jl .project_loop
-
-    ; 4. Отрисовка 6 квадратных граней (по 2 треугольника с единым освещением!)
-    xor rbx, rbx                ; face_idx = 0..5
+    ; 4. Отрисовка 6 квадратных граней (по 2 треугольника с единым освещением)
+    xor rbx, rbx
 .draw_faces_loop:
-    ; Считаем яркость 1 раз для всей грани по её нормали
     mov rax, rbx
     imul rax, 12
     lea rdi, [rel cube_normals]
     add rdi, rax
     lea rsi, [rel mat_mvp]
     lea rdx, [rel light_dir]
-    call s3l_calc_normal_light  ; EAX = яркость 56..256
+    call s3l_calc_normal_light
 
-    ; Затеняем цвет грани
     lea r9, [rel face_colors]
     mov edi, [r9 + rbx * 4]
     mov esi, eax
     call s3l_shade_color
-    mov r15d, eax               ; R15D = единый цвет для обоих треугольников грани!
+    mov r15d, eax
 
-    ; Указатель на 6 индексов текущей грани (2 треугольника * 3 индекса * 4 байта = 24 байта)
     mov rax, rbx
     imul rax, 24
     lea r8, [rel cube_indices]
     add r8, rax
     push r8
 
-    ; --- Первый треугольник грани ---
+    ; Первый треугольник грани
     mov eax, [r8 + 0]
     imul eax, 12
     lea rdi, [rel proj_verts]
@@ -104,7 +92,7 @@ main_loop:
     mov ecx, r15d
     call s3l_draw_triangle
 
-    ; --- Второй треугольник грани (того же самого цвета R15D!) ---
+    ; Второй треугольник грани
     pop r8
     mov eax, [r8 + 12]
     imul eax, 12
@@ -156,7 +144,7 @@ main_loop:
     mov ecx, 0x0000FF88
     call draw_uint
 
-    ; 6. Вывод кадра и обновление углов
+    ; 6. Вывод кадра, обновление углов и ограничение ~60 FPS для QEMU
     call gfx_flip
 
     mov eax, [rel angle_x]
@@ -169,7 +157,6 @@ main_loop:
     and eax, 1023
     mov [rel angle_y], eax
 
-    ; 7. Ограничение ~60 FPS (задержка ~16.6 мс на кадр для плавности в QEMU)
     mov rcx, DELAY
     mov rax, 16666
     call [b_system]
@@ -210,30 +197,29 @@ cube_verts:
     dd  1024,  1024,  1024
     dd -1024,  1024,  1024
 
-; Точные нормали для каждой из 6 граней куба
 cube_normals:
-    dd     0,     0, -1024      ; Передняя
-    dd     0,     0,  1024      ; Задняя
-    dd -1024,     0,     0      ; Левая
-    dd  1024,     0,     0      ; Правая
-    dd     0,  1024,     0      ; Верхняя
-    dd     0, -1024,     0      ; Нижняя
+    dd     0,     0, -1024
+    dd     0,     0,  1024
+    dd -1024,     0,     0
+    dd  1024,     0,     0
+    dd     0,  1024,     0
+    dd     0, -1024,     0
 
 cube_indices:
-    dd 0, 2, 1,  0, 3, 2        ; Передняя
-    dd 5, 7, 4,  5, 6, 7        ; Задняя
-    dd 4, 3, 0,  4, 7, 3        ; Левая
-    dd 1, 6, 5,  1, 2, 6        ; Правая
-    dd 3, 6, 2,  3, 7, 6        ; Верхняя
-    dd 4, 1, 5,  4, 0, 1        ; Нижняя
+    dd 0, 2, 1,  0, 3, 2
+    dd 5, 7, 4,  5, 6, 7
+    dd 4, 3, 0,  4, 7, 3
+    dd 1, 6, 5,  1, 2, 6
+    dd 3, 6, 2,  3, 7, 6
+    dd 4, 1, 5,  4, 0, 1
 
 face_colors:
-    dd 0x00FF4D6D               ; Кораллово-красный
-    dd 0x002EC4B6               ; Бирюзовый
-    dd 0x00FFBE0B               ; Золотисто-жёлтый
-    dd 0x003A86FF               ; Небесно-синий
-    dd 0x008AC926               ; Лаймово-зелёный
-    dd 0x009B5DE5               ; Фиолетовый
+    dd 0x00FF4D6D
+    dd 0x002EC4B6
+    dd 0x00FFBE0B
+    dd 0x003A86FF
+    dd 0x008AC926
+    dd 0x009B5DE5
 
 proj_verts:     times 8 * 3 dd 0
 mat_rx:         times 16 dd 0
