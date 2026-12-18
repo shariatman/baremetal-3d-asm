@@ -97,6 +97,11 @@ start:
 
     call gfx_flip
 
+    ; Ограничение ~60 FPS для комфортного отображения в QEMU
+    mov rcx, DELAY
+    mov rax, 16666
+    call [b_system]
+
     call [b_input]
     cmp al, 0
     je .main_loop
