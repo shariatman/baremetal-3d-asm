@@ -1,0 +1,4 @@
+*.app
+*.img
+*.o
+__pycache__/
