@@ -169,6 +169,11 @@ main_loop:
     and eax, 1023
     mov [rel angle_y], eax
 
+    ; 7. Ограничение ~60 FPS (задержка ~16.6 мс на кадр для плавности в QEMU)
+    mov rcx, DELAY
+    mov rax, 16666
+    call [b_system]
+
     jmp main_loop
 
 .exit_app:
