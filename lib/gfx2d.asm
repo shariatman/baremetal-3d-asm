@@ -11,22 +11,39 @@
 ; -----------------------------------------------------------------------------
 gfx_init:
     mov rax, [0x5080]
-    mov [rel real_lfb], rax         ; Физический адрес VRAM
+    test rax, rax
+    jz .init_fail                   ; VRAM не инициализирована
+    mov [rel real_lfb], rax
 
     movzx rax, word [0x5088]
+    test rax, rax
+    jz .init_fail
+    cmp rax, 3840
+    ja .init_fail                   ; Защита от некорректной ширины
     mov [rel scr_w], rax
     mov rcx, rax
     shl rcx, 2
-    mov [rel scr_stride], rcx       ; Длина строки в байтах (scr_w * 4)
+    mov [rel scr_stride], rcx
 
     movzx rdx, word [0x508A]
+    test rdx, rdx
+    jz .init_fail
+    cmp rdx, 2160
+    ja .init_fail                   ; Защита от некорректной высоты
     mov [rel scr_h], rdx
 
     imul rcx, rdx
+    cmp rcx, 16777216               ; Лимит 16 МиБ на кадровый буфер (до 2560x1440)
+    ja .init_fail
     mov [rel screen_bytes], rcx
 
     lea rax, [rel back_buffer]
     mov [rel lfb_addr], rax
+    mov eax, 1                      ; Успех
+    ret
+
+.init_fail:
+    xor eax, eax                    ; Ошибка инициализации видеорежима
     ret
 
 ; -----------------------------------------------------------------------------
@@ -344,7 +361,8 @@ draw_line:
 
     test ecx, 8                     ; BOTTOM (y > max_y)
     jz .try_top
-    ; x = x1 + dx * (max_y - y1) / dy
+    test rsi, rsi
+    jz .line_done                   ; Защита от деления на 0 (dy == 0)
     mov rax, r9
     sub rax, r11
     imul rax, rdi
@@ -357,7 +375,8 @@ draw_line:
 .try_top:
     test ecx, 4                     ; TOP (y < 0)
     jz .try_right
-    ; x = x1 + dx * (0 - y1) / dy
+    test rsi, rsi
+    jz .line_done                   ; Защита от деления на 0 (dy == 0)
     mov rax, r11
     neg rax
     imul rax, rdi
@@ -370,7 +389,8 @@ draw_line:
 .try_right:
     test ecx, 2                     ; RIGHT (x > max_x)
     jz .try_left
-    ; y = y1 + dy * (max_x - x1) / dx
+    test rdi, rdi
+    jz .line_done                   ; Защита от деления на 0 (dx == 0)
     mov rax, r8
     sub rax, r10
     imul rax, rsi
@@ -382,7 +402,8 @@ draw_line:
     jmp .apply_clip
 
 .try_left:
-    ; LEFT (x < 0): y = y1 + dy * (0 - x1) / dx
+    test rdi, rdi
+    jz .line_done                   ; Защита от деления на 0 (dx == 0)
     mov rax, r10
     neg rax
     imul rax, rsi
