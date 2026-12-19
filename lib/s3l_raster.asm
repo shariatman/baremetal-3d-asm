@@ -1,5 +1,5 @@
 ; =============================================================================
-; s3l_raster.asm — Монолитный растеризатор треугольников без дыр (x86-64)
+; s3l_raster.asm — Монолитный растеризатор без дыр с инкрементальным Z (x86-64)
 ; =============================================================================
 
 s3l_init:
@@ -193,6 +193,55 @@ s3l_draw_triangle:
     add rax, rcx
     mov [rel w2_row], rax
 
+    ; 4. Предвычисление инкрементальной глубины в формате 48.16 (всего 3 деления на треугольник!)
+    mov rbp, [rel tri_area]
+
+    ; z_row = ((w0_row*z0 + w1_row*z1 + w2_row*z2) << 16) / tri_area
+    mov rax, [rel w0_row]
+    imul rax, [rel z0]
+    mov rcx, [rel w1_row]
+    imul rcx, [rel z1]
+    add rax, rcx
+    mov rcx, [rel w2_row]
+    imul rcx, [rel z2]
+    add rax, rcx
+    cqo
+    shld rdx, rax, 16
+    shl rax, 16
+    idiv rbp
+    mov [rel z_row], rax
+
+    ; dz_dx = ((e0_dx*z0 + e1_dx*z1 + e2_dx*z2) << 16) / tri_area
+    mov rax, [rel e0_dx]
+    imul rax, [rel z0]
+    mov rcx, [rel e1_dx]
+    imul rcx, [rel z1]
+    add rax, rcx
+    mov rcx, [rel e2_dx]
+    imul rcx, [rel z2]
+    add rax, rcx
+    cqo
+    shld rdx, rax, 16
+    shl rax, 16
+    idiv rbp
+    mov [rel dz_dx], rax
+
+    ; dz_dy = ((e0_dy*z0 + e1_dy*z1 + e2_dy*z2) << 16) / tri_area
+    mov rax, [rel e0_dy]
+    imul rax, [rel z0]
+    mov rcx, [rel e1_dy]
+    imul rcx, [rel z1]
+    add rax, rcx
+    mov rcx, [rel e2_dy]
+    imul rcx, [rel z2]
+    add rax, rcx
+    cqo
+    shld rdx, rax, 16
+    shl rax, 16
+    idiv rbp
+    mov [rel dz_dy], rax
+
+    ; 5. Начальные указатели на буферы кадра и Z
     mov rax, r15
     imul rax, [rel scr_stride]
     lea rdi, [rax + r14 * 4]
@@ -206,12 +255,13 @@ s3l_draw_triangle:
     add rax, [rel zbuffer_addr]
     mov [rel row_zb_ptr], rax
 
-    mov rbp, [rel tri_area]
-
 .y_loop:
-    mov r8, [rel w0_row]
-    mov r9, [rel w1_row]
+    mov r8,  [rel w0_row]
+    mov r9,  [rel w1_row]
     mov r10, [rel w2_row]
+    mov r11, [rel z_row]            ; Текущая глубина Z (формат 48.16)
+    mov r12, [rel dz_dx]            ; Шаг глубины по X
+    mov r13d, [rel tri_color]       ; Цвет треугольника в регистре
 
     mov rdi, [rel row_fb_ptr]
     mov rsi, [rel row_zb_ptr]
@@ -225,30 +275,21 @@ s3l_draw_triangle:
     cmp r10, 0
     jl .next_px
 
-    mov rax, r8
-    imul rax, [rel z0]
-    mov rcx, r9
-    imul rcx, [rel z1]
-    add rax, rcx
-    mov rcx, r10
-    imul rcx, [rel z2]
-    add rax, rcx
-    cqo
-    idiv rbp
-
+    mov rax, r11
+    sar rax, 16                     ; Целая глубина Z за 1 такт (без imul и idiv!)
     cmp rax, 0xFFFF
-    jge .next_px
+    jae .next_px
     cmp ax, [rsi]
     jae .next_px
 
     mov [rsi], ax
-    mov eax, [rel tri_color]
-    mov [rdi], eax
+    mov [rdi], r13d
 
 .next_px:
-    add r8, [rel e0_dx]
-    add r9, [rel e1_dx]
+    add r8,  [rel e0_dx]
+    add r9,  [rel e1_dx]
     add r10, [rel e2_dx]
+    add r11, r12                    ; z_curr += dz_dx за 1 такт!
     add rdi, 4
     add rsi, 2
     inc r14
@@ -261,6 +302,8 @@ s3l_draw_triangle:
     add [rel w1_row], rax
     mov rax, [rel e2_dy]
     add [rel w2_row], rax
+    mov rax, [rel dz_dy]
+    add [rel z_row], rax
 
     mov rax, [rel scr_stride]
     add [rel row_fb_ptr], rax
@@ -279,6 +322,9 @@ s3l_draw_triangle:
     pop r12
     pop rbp
     pop rbx
+    ret
+
+.reject:
     ret
 
 zbuffer_addr:   dq 0
@@ -306,8 +352,9 @@ w0_row: dq 0
 w1_row: dq 0
 w2_row: dq 0
 
+z_row:  dq 0
+dz_dx:  dq 0
+dz_dy:  dq 0
+
 row_fb_ptr: dq 0
 row_zb_ptr: dq 0
-
-.reject:
-    ret
