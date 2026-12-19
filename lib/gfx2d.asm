@@ -1,29 +1,23 @@
 ; =============================================================================
-; gfx2d.asm — Оптимизированная 2D-библиотека + двойная буферизация SSE (x86-64)
-; Для BareMetal OS
+; gfx2d.asm (v2) — 2D-библиотека с двойной буферизацией, System V ABI и клиппингом
+; Для BareMetal OS (x86-64 NASM)
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; gfx_init: Инициализация SSE, видеорежима и скрытого буфера в RAM
+; gfx_init: Инициализация параметров видеорежима и двойного буфера в RAM
+; Input:    нет (читает таблицу параметров видеорежима Pure64 по 0x5080)
+; Clobbers: RAX, RCX, RDX, FLAGS
+; Preserves: RBX, RBP, RSI, RDI, R8-R15
 ; -----------------------------------------------------------------------------
 gfx_init:
-    mov rax, cr0
-    and ax, 0xFFFB              ; Сброс EM
-    or ax, 0x0002               ; Установка MP
-    mov cr0, rax
-
-    mov rax, cr4
-    or ax, 3 << 9               ; Установка OSFXSR и OSXMMEXCPT
-    mov cr4, rax
-
     mov rax, [0x5080]
-    mov [rel real_lfb], rax     ; Физический адрес VRAM
+    mov [rel real_lfb], rax         ; Физический адрес VRAM
 
     movzx rax, word [0x5088]
     mov [rel scr_w], rax
     mov rcx, rax
     shl rcx, 2
-    mov [rel scr_stride], rcx   ; Длина одной строки в байтах (scr_w * 4)
+    mov [rel scr_stride], rcx       ; Длина строки в байтах (scr_w * 4)
 
     movzx rdx, word [0x508A]
     mov [rel scr_h], rdx
@@ -36,7 +30,10 @@ gfx_init:
     ret
 
 ; -----------------------------------------------------------------------------
-; gfx_clear: Сверхбыстрая очистка скрытого буфера на SSE (EAX = цвет BGRA)
+; gfx_clear: Быстрая очистка скрытого буфера через SSE2 (unrolled 64B)
+; Input:    EAX = цвет BGRA
+; Clobbers: RAX, RCX, RDX, RDI, XMM0, FLAGS
+; Preserves: RBX, RBP, RSI, R8-R15
 ; -----------------------------------------------------------------------------
 gfx_clear:
     movd xmm0, eax
@@ -68,7 +65,10 @@ gfx_clear:
     ret
 
 ; -----------------------------------------------------------------------------
-; gfx_flip: Переброс кадра из RAM в VRAM мимо кэша (Non-Temporal SSE)
+; gfx_flip: Переброс кадра из RAM в VRAM мимо кэша (Non-Temporal SSE2)
+; Input:    нет
+; Clobbers: RAX, RCX, RDX, RSI, RDI, XMM0-XMM3, FLAGS
+; Preserves: RBX, RBP, R8-R15
 ; -----------------------------------------------------------------------------
 gfx_flip:
     mov rsi, [rel lfb_addr]
@@ -122,7 +122,10 @@ gfx_flip:
     ret
 
 ; -----------------------------------------------------------------------------
-; put_pixel: Точка с отсечением границ (RDI=x, RSI=y, EDX=color)
+; put_pixel: Вывод пикселя с отсечением границ экрана
+; Input:    RDI = x, RSI = y, EDX = цвет BGRA
+; Clobbers: RSI, RDI, FLAGS
+; Preserves: RAX, RBX, RCX, RDX, RBP, R8-R15
 ; -----------------------------------------------------------------------------
 put_pixel:
     cmp rdi, [rel scr_w]
@@ -139,7 +142,10 @@ put_pixel:
     ret
 
 ; -----------------------------------------------------------------------------
-; draw_hline: Горизонтальная линия 64-bit (RDI=x1, RSI=x2, RDX=y, ECX=color)
+; draw_hline: Горизонтальная линия 64-bit с клиппингом
+; Input:    RDI = x1, RSI = x2, RDX = y, ECX = цвет BGRA
+; Clobbers: RAX, RCX, RDX, RSI, RDI, R8, FLAGS
+; Preserves: RBX, RBP, R9-R15
 ; -----------------------------------------------------------------------------
 draw_hline:
     cmp rdx, [rel scr_h]
@@ -189,7 +195,10 @@ draw_hline:
     ret
 
 ; -----------------------------------------------------------------------------
-; draw_vline: Вертикальная линия (RDI=x, RSI=y1, RDX=y2, ECX=color)
+; draw_vline: Вертикальная линия с клиппингом
+; Input:    RDI = x, RSI = y1, RDX = y2, ECX = цвет BGRA
+; Clobbers: RAX, RDX, RSI, RDI, R8, R9, FLAGS
+; Preserves: RBX, RCX, RBP, R10-R15
 ; -----------------------------------------------------------------------------
 draw_vline:
     cmp rdi, [rel scr_w]
@@ -231,9 +240,13 @@ draw_vline:
     ret
 
 ; -----------------------------------------------------------------------------
-; draw_line: Линия Брезенхэма (RDI=x1, RSI=y1, RDX=x2, RCX=y2, R8D=color)
+; draw_line: Линия с отсечением Коэна-Сазерленда и шаговым Брезенхэмом (без imul в цикле)
+; Input:    RDI = x1, RSI = y1, RDX = x2, RCX = y2, R8D = цвет BGRA
+; Clobbers: RAX, RCX, RDX, RSI, RDI, R8-R11, FLAGS
+; Preserves: RBX, RBP, R12-R15 (стек выровнен по 16 байтам)
 ; -----------------------------------------------------------------------------
 draw_line:
+    ; Быстрые пути для горизонтальных и вертикальных отрезков
     cmp rsi, rcx
     jne .check_v
     mov rsi, rdx
@@ -243,323 +256,444 @@ draw_line:
 
 .check_v:
     cmp rdi, rdx
-    jne .general_line
+    jne .clip_and_draw
     mov rdx, rcx
     mov ecx, r8d
     jmp draw_vline
 
-.general_line:
+.clip_and_draw:
+    ; Нечётное число push (5 регистров = 40 байт) -> стек выровнен по 16 байтам!
     push rbx
-    push r12
-    push r13
-
-    mov r10, rdi
-    mov r11, rsi
-    mov r12, rdx
-    mov r13, rcx
-
-    mov rax, r12
-    sub rax, r10
-    mov rdi, 1
-    jge .dx_pos
-    neg rax
-    mov rdi, -1
-.dx_pos:
-    mov rcx, rax
-
-    mov rax, r13
-    sub rax, r11
-    mov rsi, 1
-    jge .dy_pos
-    neg rax
-    mov rsi, -1
-.dy_pos:
-    neg rax
-    mov rbx, rax
-
-    mov r9, rcx
-    add r9, rbx
-
-.bres_loop:
-    cmp r10, [rel scr_w]
-    jae .skip_px
-    cmp r11, [rel scr_h]
-    jae .skip_px
-    mov rax, r11
-    imul rax, [rel scr_stride]
-    lea rdx, [rax + r10 * 4]
-    add rdx, [rel lfb_addr]
-    mov [rdx], r8d
-.skip_px:
-
-    cmp r10, r12
-    jne .cont
-    cmp r11, r13
-    je .bres_done
-.cont:
-    mov rax, r9
-    shl rax, 1
-    cmp rax, rbx
-    jl .check_dx
-    add r9, rbx
-    add r10, rdi
-.check_dx:
-    cmp rax, rcx
-    jg .bres_loop
-    add r9, rcx
-    add r11, rsi
-    jmp .bres_loop
-
-.bres_done:
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-; -----------------------------------------------------------------------------
-; draw_rect: Контур прямоугольника (RDI=x, RSI=y, RDX=w, RCX=h, R8D=color)
-; -----------------------------------------------------------------------------
-draw_rect:
-    cmp rdx, 0
-    jle .skip
-    cmp rcx, 0
-    jle .skip
-
     push r12
     push r13
     push r14
     push r15
-    push rbx
 
-    mov r12, rdi
-    mov r13, rsi
-    lea r14, [rdi + rdx - 1]
-    lea r15, [rsi + rcx - 1]
-    mov ebx, r8d
+    mov r10, rdi                    ; x1
+    mov r11, rsi                    ; y1
+    mov r12, rdx                    ; x2
+    mov r13, rcx                    ; y2
+    mov r15d, r8d                   ; color
 
-    mov rdi, r12
-    mov rsi, r14
-    mov rdx, r13
+    mov r8, [rel scr_w]
+    dec r8                          ; r8 = max_x (scr_w - 1)
+    mov r9, [rel scr_h]
+    dec r9                          ; r9 = max_y (scr_h - 1)
+
+    ; --- Цикл геометрического отсечения Коэна-Сазерленда ---
+    ; Коды границ: 1=LEFT (x<0), 2=RIGHT (x>max_x), 4=TOP (y<0), 8=BOTTOM (y>max_y)
+.cs_loop:
+    ; Вычисляем outcode1 (EAX) для (r10, r11)
+    xor eax, eax
+    cmp r10, 0
+    jge .c1_r
+    or eax, 1
+.c1_r:
+    cmp r10, r8
+    jle .c1_t
+    or eax, 2
+.c1_t:
+    cmp r11, 0
+    jge .c1_b
+    or eax, 4
+.c1_b:
+    cmp r11, r9
+    jle .c2_start
+    or eax, 8
+
+.c2_start:
+    ; Вычисляем outcode2 (EBX) для (r12, r13)
+    xor ebx, ebx
+    cmp r12, 0
+    jge .c2_r
+    or ebx, 1
+.c2_r:
+    cmp r12, r8
+    jle .c2_t
+    or ebx, 2
+.c2_t:
+    cmp r13, 0
+    jge .c2_b
+    or ebx, 4
+.c2_b:
+    cmp r13, r9
+    jle .cs_check
+    or ebx, 8
+
+.cs_check:
+    mov ecx, eax
+    or ecx, ebx
+    jz .cs_accept                   ; Оба конца внутри экрана -> рисуем без проверок!
+
+    mov ecx, eax
+    and ecx, ebx
+    jnz .line_done                  ; Оба конца за одной границей -> отрезок невидим!
+
+    ; Выбираем точку вне экрана (ECX = outcode_out)
+    mov ecx, eax
+    test ecx, ecx
+    jnz .clip_p1
     mov ecx, ebx
-    call draw_hline
 
+.clip_p1:
+    ; Дельта отрезка: RDI = dx = x2 - x1, RSI = dy = y2 - y1
     mov rdi, r12
-    mov rsi, r14
-    mov rdx, r15
-    mov ecx, ebx
-    call draw_hline
-
-    mov rdi, r12
+    sub rdi, r10
     mov rsi, r13
-    mov rdx, r15
-    mov ecx, ebx
-    call draw_vline
+    sub rsi, r11
 
-    mov rdi, r14
-    mov rsi, r13
-    mov rdx, r15
-    mov ecx, ebx
-    call draw_vline
+    test ecx, 8                     ; BOTTOM (y > max_y)
+    jz .try_top
+    ; x = x1 + dx * (max_y - y1) / dy
+    mov rax, r9
+    sub rax, r11
+    imul rax, rdi
+    cqo
+    idiv rsi
+    add rax, r10
+    mov rdx, r9
+    jmp .apply_clip
 
-    pop rbx
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-.skip:
-    ret
+.try_top:
+    test ecx, 4                     ; TOP (y < 0)
+    jz .try_right
+    ; x = x1 + dx * (0 - y1) / dy
+    mov rax, r11
+    neg rax
+    imul rax, rdi
+    cqo
+    idiv rsi
+    add rax, r10
+    xor rdx, rdx
+    jmp .apply_clip
 
+.try_right:
+    test ecx, 2                     ; RIGHT (x > max_x)
+    jz .try_left
+    ; y = y1 + dy * (max_x - x1) / dx
+    mov rax, r8
+    sub rax, r10
+    imul rax, rsi
+    cqo
+    idiv rdi
+    add rax, r11
+    mov rdx, rax
+    mov rax, r8
+    jmp .apply_clip
+
+.try_left:
+    ; LEFT (x < 0): y = y1 + dy * (0 - x1) / dx
+    mov rax, r10
+    neg rax
+    imul rax, rsi
+    cqo
+    idiv rdi
+    add rax, r11
+    mov rdx, rax
+    xor rax, rax
+
+.apply_clip:
+    ; RAX = новый X, RDX = новый Y
+    test ecx, eax                   ; Проверяем, P1 или P2 обрезали
+    ; Сравниваем ecx с исходным outcode1 (сохранён в старших битах? Проще проверить P1 != 0)
+    cmp ecx, ebx
+    je .update_p2
+    ; Если outcode1 != 0, мы всегда брали outcode1 первым
+    mov r10, rax
+    mov r11, rdx
+    jmp .cs_loop
+.update_p2:
+mov r12, rax
+mov r13, rdx
+jmp .cs_loop
+; --- Шаговый цикл Брезенхэма (0 умножений и 0 проверок границ внутри!) ---
+.cs_accept:
+; Начальный адрес пикселя в RDI: back_buffer + y1 * scr_stride + x1 * 4
+mov rdi, r11
+imul rdi, [rel scr_stride]
+lea rdi, [rdi + r10 * 4]
+add rdi, [rel lfb_addr]
+; Шаг по X в байтах (RSI = +4 или -4) и abs(dx) в RCX
+mov rax, r12
+sub rax, r10
+mov rsi, 4
+jge .dx_ok
+neg rax
+mov rsi, -4
+.dx_ok:
+mov rcx, rax                    ; RCX = dx
+; Шаг по Y в байтах (R14 = +stride или -stride) и -abs(dy) в RBX
+mov r14, [rel scr_stride]
+mov rax, r13
+sub rax, r11
+jge .dy_ok
+neg rax
+neg r14
+.dy_ok:
+neg rax
+mov rbx, rax                    ; RBX = -dy
+; Количество шагов = max(dx, dy) + 1 в R8
+mov r8, rcx
+mov rax, rbx
+neg rax
+cmp r8, rax
+jge .steps_ok
+mov r8, rax
+.steps_ok:
+inc r8                          ; R8 = общее число пикселей отрезка
+mov r9, rcx
+add r9, rbx                     ; R9 = err = dx - dy
+.bres_loop:
+mov [rdi], r15d                 ; Прямая запись пикселя без вычисления адреса!
+dec r8
+jz .line_done
+mov rax, r9
+shl rax, 1                      ; e2 = 2 * err
+cmp rax, rbx
+jl .step_y
+add r9, rbx
+add rdi, rsi                    ; Шаг адреса по X (+4 или -4)
+.step_y:
+cmp rax, rcx
+jg .bres_loop
+add r9, rcx
+add rdi, r14                    ; Шаг адреса по Y (+stride или -stride)
+jmp .bres_loop
+.line_done:
+pop r15
+pop r14
+pop r13
+pop r12
+pop rbx
+ret
 ; -----------------------------------------------------------------------------
-; fill_rect: Закрашенный прямоугольник (RDI=x, RSI=y, RDX=w, RCX=h, R8D=color)
+; draw_rect: Контур прямоугольника (System V ABI, 16-byte aligned stack)
+; Input:    RDI = x, RSI = y, RDX = w, RCX = h, R8D = color
+; Clobbers: RAX, RCX, RDX, RSI, RDI, R8, R9, FLAGS
+; Preserves: RBX, RBP, R12-R15
+; -----------------------------------------------------------------------------
+draw_rect:
+cmp rdx, 0
+jle .skip
+cmp rcx, 0
+jle .skip
+push r12
+push r13
+push r14
+push r15
+push rbx                        ; 5 pushes -> стек выровнен по 16 байтам
+mov r12, rdi
+mov r13, rsi
+lea r14, [rdi + rdx - 1]
+lea r15, [rsi + rcx - 1]
+mov ebx, r8d
+mov rdi, r12
+mov rsi, r14
+mov rdx, r13
+mov ecx, ebx
+call draw_hline
+mov rdi, r12
+mov rsi, r14
+mov rdx, r15
+mov ecx, ebx
+call draw_hline
+mov rdi, r12
+mov rsi, r13
+mov rdx, r15
+mov ecx, ebx
+call draw_vline
+mov rdi, r14
+mov rsi, r13
+mov rdx, r15
+mov ecx, ebx
+call draw_vline
+pop rbx
+pop r15
+pop r14
+pop r13
+pop r12
+.skip:
+ret
+; -----------------------------------------------------------------------------
+; fill_rect: Закрашенный прямоугольник 64-bit
+; Input:    RDI = x, RSI = y, RDX = w, RCX = h, R8D = color
+; Clobbers: RAX, RCX, RDX, RSI, RDI, R8-R10, FLAGS
+; Preserves: RBX, RBP, R11-R15
 ; -----------------------------------------------------------------------------
 fill_rect:
-    cmp rdx, 0
-    jle .skip
-    cmp rcx, 0
-    jle .skip
-
-    add rdx, rdi
-    add rcx, rsi
-
-    cmp rdi, 0
-    jge .x1_ok
-    xor rdi, rdi
+cmp rdx, 0
+jle .skip
+cmp rcx, 0
+jle .skip
+add rdx, rdi
+add rcx, rsi
+cmp rdi, 0
+jge .x1_ok
+xor rdi, rdi
 .x1_ok:
-    cmp rsi, 0
-    jge .y1_ok
-    xor rsi, rsi
+cmp rsi, 0
+jge .y1_ok
+xor rsi, rsi
 .y1_ok:
-    cmp rdx, [rel scr_w]
-    jle .x2_ok
-    mov rdx, [rel scr_w]
+cmp rdx, [rel scr_w]
+jle .x2_ok
+mov rdx, [rel scr_w]
 .x2_ok:
-    cmp rcx, [rel scr_h]
-    jle .y2_ok
-    mov rcx, [rel scr_h]
+cmp rcx, [rel scr_h]
+jle .y2_ok
+mov rcx, [rel scr_h]
 .y2_ok:
-
-    sub rdx, rdi
-    jle .skip
-    sub rcx, rsi
-    jle .skip
-
-    mov eax, r8d
-    mov r9, rax
-    shl r9, 32
-    or r9, rax
-
-    mov r10, [rel scr_stride]
-    imul rsi, r10
-    shl rdi, 2
-    add rsi, rdi
-    add rsi, [rel lfb_addr]
-
-    mov r8, rcx
-    cld
-
+sub rdx, rdi
+jle .skip
+sub rcx, rsi
+jle .skip
+mov eax, r8d
+mov r9, rax
+shl r9, 32
+or r9, rax
+mov r10, [rel scr_stride]
+imul rsi, r10
+shl rdi, 2
+add rsi, rdi
+add rsi, [rel lfb_addr]
+mov r8, rcx
+cld
 .row_loop:
-    mov rdi, rsi
-    mov rcx, rdx
-    mov rax, r9
-
-    test rcx, 1
-    jz .even
-    stosd
-    dec rcx
+mov rdi, rsi
+mov rcx, rdx
+mov rax, r9
+test rcx, 1
+jz .even
+stosd
+dec rcx
 .even:
-    shr rcx, 1
-    rep stosq
-
-    add rsi, r10
-    dec r8
-    jnz .row_loop
-
+shr rcx, 1
+rep stosq
+add rsi, r10
+dec r8
+jnz .row_loop
 .skip:
-    ret
-
+ret
 ; -----------------------------------------------------------------------------
-; draw_circle: Контур круга по Брезенхэму (RDI=cx, RSI=cy, RDX=R, ECX=color)
+; draw_circle: Контур круга по Брезенхэму (System V ABI, callee-saved регистры)
+; Input:    RDI = cx, RSI = cy, RDX = R, ECX = color
+; Clobbers: RAX, RCX, RDX, RSI, RDI, FLAGS
+; Preserves: RBX, RBP, R8-R15
 ; -----------------------------------------------------------------------------
 draw_circle:
-    cmp rdx, 0
-    jl .skip
-
-    push rbx
-    push r12
-    push r13
-    push r14
-
-    mov r12, rdi
-    mov r13, rsi
-    mov r14d, ecx
-    xor r8, r8
-    mov r9, rdx
-
-    mov r10, 3
-    mov rax, rdx
-    shl rax, 1
-    sub r10, rax
-
-.cloop:
-    cmp r8, r9
-    jg .cdone
-
-    lea rdi, [r12 + r8]
-    lea rsi, [r13 + r9]
-    mov edx, r14d
-    call put_pixel
-
-    mov rdi, r12
-    sub rdi, r8
-    lea rsi, [r13 + r9]
-    mov edx, r14d
-    call put_pixel
-
-    lea rdi, [r12 + r8]
-    mov rsi, r13
-    sub rsi, r9
-    mov edx, r14d
-    call put_pixel
-
-    mov rdi, r12
-    sub rdi, r8
-    mov rsi, r13
-    sub rsi, r9
-    mov edx, r14d
-    call put_pixel
-
-    lea rdi, [r12 + r9]
-    lea rsi, [r13 + r8]
-    mov edx, r14d
-    call put_pixel
-
-    mov rdi, r12
-    sub rdi, r9
-    lea rsi, [r13 + r8]
-    mov edx, r14d
-    call put_pixel
-
-    lea rdi, [r12 + r9]
-    mov rsi, r13
-    sub rsi, r8
-    mov edx, r14d
-    call put_pixel
-
-    mov rdi, r12
-    sub rdi, r9
-    mov rsi, r13
-    sub rsi, r8
-    mov edx, r14d
-    call put_pixel
-
-    cmp r10, 0
-    jge .cdiag
-    lea rax, [r8 * 4 + 6]
-    add r10, rax
-    inc r8
-    jmp .cloop
-
-.cdiag:
-    mov rax, r8
-    sub rax, r9
-    lea rax, [rax * 4 + 10]
-    add r10, rax
-    inc r8
-    dec r9
-    jmp .cloop
-
-.cdone:
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-.skip:
-    ret
-
-; -----------------------------------------------------------------------------
-; fill_circle: Закрашенный круг 64-bit (RDI=cx, RSI=cy, RDX=R, ECX=color)
-; -----------------------------------------------------------------------------
-fill_circle:
 cmp rdx, 0
 jl .skip
+push rbp
 push rbx
 push r12
 push r13
 push r14
 push r15
-mov r12, rdi
-mov r13, rsi
-mov r14d, ecx
-xor rbx, rbx
-mov r15, rdx
-mov r11, 3
+sub rsp, 8                      ; 6 pushes + 8b = 56b + 8b ret = 64b (16-byte aligned!)
+mov r12, rdi                    ; cx
+mov r13, rsi                    ; cy
+mov r14d, ecx                   ; color
+xor r15, r15                    ; x = 0
+mov rbx, rdx                    ; y = R
+mov rbp, 3
 mov rax, rdx
 shl rax, 1
-sub r11, rax
+sub rbp, rax                    ; d = 3 - 2*R
+.cloop:
+cmp r15, rbx
+jg .cdone
+lea rdi, [r12 + r15]
+lea rsi, [r13 + rbx]
+mov edx, r14d
+call put_pixel
+mov rdi, r12
+sub rdi, r15
+lea rsi, [r13 + rbx]
+mov edx, r14d
+call put_pixel
+lea rdi, [r12 + r15]
+mov rsi, r13
+sub rsi, rbx
+mov edx, r14d
+call put_pixel
+mov rdi, r12
+sub rdi, r15
+mov rsi, r13
+sub rsi, rbx
+mov edx, r14d
+call put_pixel
+lea rdi, [r12 + rbx]
+lea rsi, [r13 + r15]
+mov edx, r14d
+call put_pixel
+mov rdi, r12
+sub rdi, rbx
+lea rsi, [r13 + r15]
+mov edx, r14d
+call put_pixel
+lea rdi, [r12 + rbx]
+mov rsi, r13
+sub rsi, r15
+mov edx, r14d
+call put_pixel
+mov rdi, r12
+sub rdi, rbx
+mov rsi, r13
+sub rsi, r15
+mov edx, r14d
+call put_pixel
+cmp rbp, 0
+jge .cdiag
+lea rax, [r15 * 4 + 6]
+add rbp, rax
+inc r15
+jmp .cloop
+.cdiag:
+mov rax, r15
+sub rax, rbx
+lea rax, [rax * 4 + 10]
+add rbp, rax
+inc r15
+dec rbx
+jmp .cloop
+.cdone:
+add rsp, 8
+pop r15
+pop r14
+pop r13
+pop r12
+pop rbx
+pop rbp
+.skip:
+ret
+; -----------------------------------------------------------------------------
+; fill_circle: Закрашенный круг 64-bit (System V ABI, 16-byte aligned stack)
+; Input:    RDI = cx, RSI = cy, RDX = R, ECX = color
+; Clobbers: RAX, RCX, RDX, RSI, RDI, R8, FLAGS
+; Preserves: RBX, RBP, R9-R15
+; -----------------------------------------------------------------------------
+fill_circle:
+cmp rdx, 0
+jl .skip
+push rbp
+push rbx
+push r12
+push r13
+push r14
+push r15
+sub rsp, 8                      ; 6 pushes + 8b -> 16-byte aligned stack!
+mov r12, rdi                    ; cx
+mov r13, rsi                    ; cy
+mov r14d, ecx                   ; color
+xor rbx, rbx                    ; x = 0
+mov r15, rdx                    ; y = R
+mov rbp, 3
+mov rax, rdx
+shl rax, 1
+sub rbp, rax                    ; d = 3 - 2*R
 .floop:
 cmp rbx, r15
 jg .fdone
-push r11
 mov rdi, r12
 sub rdi, rbx
 lea rsi, [r12 + rbx]
@@ -586,75 +720,96 @@ mov rdx, r13
 sub rdx, rbx
 mov ecx, r14d
 call draw_hline
-pop r11
-cmp r11, 0
+cmp rbp, 0
 jge .fdiag
 lea rax, [rbx * 4 + 6]
-add r11, rax
+add rbp, rax
 inc rbx
 jmp .floop
 .fdiag:
 mov rax, rbx
 sub rax, r15
 lea rax, [rax * 4 + 10]
-add r11, rax
+add rbp, rax
 inc rbx
 dec r15
 jmp .floop
 .fdone:
+add rsp, 8
 pop r15
 pop r14
 pop r13
 pop r12
 pop rbx
+pop rbp
 .skip:
 ret
 ; =============================================================================
-; Вывод текста и чисел (шрифт 8x8)
+; Вывод текста и чисел (шрифт 8x8, System V ABI & Thread-Safe)
 ; =============================================================================
+; -----------------------------------------------------------------------------
+; draw_char: Вывод символа 8x8 (callee-saved регистры, 16-byte aligned stack)
+; Input:    RDI = x, RSI = y, DL = ASCII char, ECX = color
+; Clobbers: RAX, RCX, RDX, RSI, RDI, FLAGS
+; Preserves: RBX, RBP, R8-R15
+; -----------------------------------------------------------------------------
 draw_char:
-push rbx
-push r12
-push r13
-push r14
-call get_glyph_ptr
-test rax, rax
-jz .done
-mov r12, rdi
-mov r13, rsi
-mov r14, rax
-mov ebx, ecx
-xor r8, r8
-.row_loop:
-movzx r9d, byte [r14 + r8]
-xor r10, r10
-.col_loop:
-bt r9d, 0
-jnc .next_px
-lea rdi, [r12 + r10]
-lea rsi, [r13 + r8]
-mov edx, ebx
-call put_pixel
-.next_px:
-shr r9d, 1
-inc r10
-cmp r10, 8
-jl .col_loop
-inc r8
-cmp r8, 8
-jl .row_loop
-.done:
-pop r14
-pop r13
-pop r12
-pop rbx
-ret
-draw_string:
+push rbp
 push rbx
 push r12
 push r13
 push r14
 push r15
+sub rsp, 8                      ; 16-byte aligned stack
+call get_glyph_ptr
+test rax, rax
+jz .done
+mov r12, rdi                    ; x
+mov r13, rsi                    ; y
+mov r14, rax                    ; glyph ptr
+mov ebx, ecx                    ; color
+xor r15, r15                    ; row = 0
+.row_loop:
+movzx ebp, byte [r14 + r15]
+xor ecx, ecx                    ; col = 0
+.col_loop:
+bt ebp, 0
+jnc .next_px
+push rcx                        ; Сохраняем col (стек будет кратен 8, ок для put_pixel)
+lea rdi, [r12 + rcx]
+lea rsi, [r13 + r15]
+mov edx, ebx
+call put_pixel
+pop rcx
+.next_px:
+shr ebp, 1
+inc ecx
+cmp ecx, 8
+jl .col_loop
+inc r15
+cmp r15, 8
+jl .row_loop
+.done:
+add rsp, 8
+pop r15
+pop r14
+pop r13
+pop r12
+pop rbx
+pop rbp
+ret
+; -----------------------------------------------------------------------------
+; draw_string: Вывод ASCIIZ-строки (System V ABI, 16-byte aligned stack)
+; Input:    RDI = x, RSI = y, RDX = ptr на строку, ECX = color
+; Clobbers: RAX, RCX, RDX, RSI, RDI, FLAGS
+; Preserves: RBX, RBP, R8-R15
+; -----------------------------------------------------------------------------
+draw_string:
+push rbx
+push r12
+push r13
+push r14
+push r15                        ; 5 pushes -> 16-byte aligned stack!
 mov r12, rdi
 mov r13, rsi
 mov r14, rdx
@@ -677,45 +832,32 @@ pop r13
 pop r12
 pop rbx
 ret
+; -----------------------------------------------------------------------------
+; draw_uint: Потокобезопасный вывод uint64 на стеке (без статического буфера)
+; Input:    RDI = x, RSI = y, RDX = unsigned 64-bit value, ECX = color
+; Clobbers: RAX, RCX, RDX, R8-R10, FLAGS
+; Preserves: RBX, RBP, RSI, RDI, R11-R15
+; -----------------------------------------------------------------------------
 draw_uint:
-    push rbx
-    push r12
-    push r13
-    push r14
-
-    mov r12, rdi                ; X
-    mov r13, rsi                ; Y
-    mov r14d, ecx               ; Color
-    mov rax, rdx                ; Value
-
-    lea rbx, [rel num_buf + 22]
-    mov byte [rbx + 1], 0
-    mov rcx, 10
-
+sub rsp, 40                     ; 40 + 8 (ret) = 48 байт -> стек выровнен по 16 байтам!
+mov r8d, ecx
+mov rax, rdx
+lea r9, [rsp + 31]
+mov byte [r9], 0
+mov r10d, 10
 .div_loop:
-    xor rdx, rdx
-    div rcx
-    add dl, '0'
-    mov [rbx], dl
-    dec rbx
-    test rax, rax
-    jnz .div_loop
-
-    inc rbx
-    mov rdi, r12                ; X
-    mov rsi, r13                ; Y
-    mov rdx, rbx                ; Pointer to static buffer
-    mov ecx, r14d               ; Color
-    call draw_string
-
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-num_buf: times 24 db 0
-
+xor edx, edx
+div r10
+add dl, '0'
+dec r9
+mov [r9], dl
+test rax, rax
+jnz .div_loop
+mov rdx, r9
+mov ecx, r8d
+call draw_string
+add rsp, 40
+ret
 get_glyph_ptr:
     movzx eax, dl
     cmp al, 32

@@ -237,16 +237,17 @@ s3l_transform_vec3:
     ret
 
 ; -----------------------------------------------------------------------------
-; s3l_transform_project: SSE2-трансформация и проекция одной точки
-; Вход: RDI = v_in, RSI = mat4, RDX = v_out -> EAX = 1 (видима) или 0 (отсечена)
+; s3l_transform_project: SSE2-трансформация и проекция одной точки (System V ABI)
+; Input:  RDI = input vertex (3 x dword), RSI = mat4 (16 x dword), RDX = output (3 x dword)
+; Output: EAX = 1 (passed near-plane test), EAX = 0 (clipped, output zeroed)
 ; -----------------------------------------------------------------------------
 s3l_transform_project:
-    sub rsp, 16
-    push rdx
+    push rbx
+    sub rsp, 16                     ; 8 (ret) + 8 (rbx) + 16 = 32 -> 16-byte aligned!
+
+    mov rbx, rdx
     mov rdx, rsp
-    add rdx, 8
     call s3l_transform_vec3
-    pop rdx
 
     movsxd r8,  dword [rsp + 0]     ; X_cam
     movsxd r9,  dword [rsp + 4]     ; Y_cam
@@ -256,6 +257,7 @@ s3l_transform_project:
     cmp r10, 32
     jle .clipped
 
+    ; X projection
     mov rax, r8
     imul rax, S3L_FOV
     cqo
@@ -263,8 +265,9 @@ s3l_transform_project:
     mov rcx, [rel scr_w]
     shr rcx, 1
     add rax, rcx
-    mov [rdx + 0], eax
+    mov [rbx + 0], eax
 
+    ; Y projection
     mov rax, r9
     imul rax, S3L_FOV
     cqo
@@ -272,14 +275,20 @@ s3l_transform_project:
     mov rcx, [rel scr_h]
     shr rcx, 1
     sub rcx, rax
-    mov [rdx + 4], ecx
+    mov [rbx + 4], ecx
 
-    mov [rdx + 8], r10d
+    ; Z depth
+    mov [rbx + 8], r10d
+
     mov eax, 1
+    pop rbx
     ret
 
 .clipped:
+    mov qword [rbx], 0
+    mov dword [rbx + 8], 0
     xor eax, eax
+    pop rbx
     ret
 
 ; -----------------------------------------------------------------------------
@@ -441,28 +450,39 @@ s3l_calc_face_light:
 
     mov r15, rcx
 
-    ; E1 = V1 - V0
+    ; E1 = V1 - V0 (полная 64-битная знаковая разность без затирания старших бит)
     movsxd r8, dword [rsi + 0]
-    sub r8d, [rdi + 0]
+    movsxd rax, dword [rdi + 0]
+    sub r8, rax
+
     movsxd r9, dword [rsi + 4]
-    sub r9d, [rdi + 4]
+    movsxd rax, dword [rdi + 4]
+    sub r9, rax
+
     movsxd r10, dword [rsi + 8]
-    sub r10d, [rdi + 8]
+    movsxd rax, dword [rdi + 8]
+    sub r10, rax
 
     ; E2 = V2 - V0
     movsxd r11, dword [rdx + 0]
-    sub r11d, [rdi + 0]
-    movsxd r12, dword [rdx + 4]
-    sub r12d, [rdi + 4]
-    movsxd r13, dword [rdx + 8]
-    sub r13d, [rdi + 8]
+    movsxd rax, dword [rdi + 0]
+    sub r11, rax
 
-    ; Внешняя нормаль N = E2 x E1 (полная 64-битная точность)
+    movsxd r12, dword [rdx + 4]
+    movsxd rax, dword [rdi + 4]
+    sub r12, rax
+
+    movsxd r13, dword [rdx + 8]
+    movsxd rax, dword [rdi + 8]
+    sub r13, rax
+
+    ; Внешняя нормаль N = E2 x E1 (масштабируем >> 8 для защиты от переполнения квадратов)
     mov rax, r12
     imul rax, r10
     mov rcx, r13
     imul rcx, r9
     sub rax, rcx
+    sar rax, 8
     mov rbx, rax
 
     mov rax, r13
@@ -470,6 +490,7 @@ s3l_calc_face_light:
     mov rcx, r11
     imul rcx, r10
     sub rax, rcx
+    sar rax, 8
     mov r14, rax
 
     mov rax, r11
@@ -477,6 +498,7 @@ s3l_calc_face_light:
     mov rcx, r12
     imul rcx, r8
     sub rax, rcx
+    sar rax, 8
     mov r8, rax
 
     ; len = isqrt(nx^2 + ny^2 + nz^2)
