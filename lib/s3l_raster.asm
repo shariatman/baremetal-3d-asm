@@ -41,6 +41,13 @@ s3l_zbuffer_clear:
     ret
 
 s3l_draw_triangle:
+    cmp dword [rdi + 8], 32
+    jle .reject
+    cmp dword [rsi + 8], 32
+    jle .reject
+    cmp dword [rdx + 8], 32
+    jle .reject
+
     push rbx
     push rbp
     push r12
@@ -301,3 +308,6 @@ w2_row: dq 0
 
 row_fb_ptr: dq 0
 row_zb_ptr: dq 0
+
+.reject:
+    ret

@@ -376,7 +376,7 @@ s3l_transform_project_batch:
     movsxd r10, r10d
 
     cmp r10, 32
-    jle .next_vert
+    jle .clipped_vert
 
     mov rax, r8
     imul rax, S3L_FOV
@@ -394,6 +394,11 @@ s3l_transform_project_batch:
     mov [r13 + 4], ecx
 
     mov [r13 + 8], r10d
+    jmp .next_vert
+
+.clipped_vert:
+    mov qword [r13], 0
+    mov dword [r13 + 8], 0
 
 .next_vert:
     add r12, 12
