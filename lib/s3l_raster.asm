@@ -268,12 +268,10 @@ s3l_draw_triangle:
     mov r14, [rel bb_min_x]
 
 .x_loop:
-    cmp r8, 0
-    jl .next_px
-    cmp r9, 0
-    jl .next_px
-    cmp r10, 0
-    jl .next_px
+    mov rax, r8
+    or  rax, r9
+    or  rax, r10
+    js  .next_px
 
     mov rax, r11
     sar rax, 16                     ; Целая глубина Z за 1 такт (без imul и idiv!)
