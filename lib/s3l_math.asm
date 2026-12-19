@@ -431,7 +431,7 @@ s3l_isqrt:
     mov rcx, rax
     add rcx, rdx
     cmp rdi, rcx
-    jl .next_bit
+    jb .next_bit
     sub rdi, rcx
     shr rax, 1
     add rax, rdx
@@ -606,74 +606,18 @@ s3l_sin_qtable:
     dw 1024
 
 ; -----------------------------------------------------------------------------
-; s3l_calc_normal_light:
-    movsxd r8, dword [rdi + 0]
-    movsxd r9, dword [rdi + 4]
-    movsxd r10, dword [rdi + 8]
-
-    movsxd rax, dword [rsi + 0 * 4]
-    imul rax, r8
-    movsxd rcx, dword [rsi + 4 * 4]
-    imul rcx, r9
-    add rax, rcx
-    movsxd rcx, dword [rsi + 8 * 4]
-    imul rcx, r10
-    add rax, rcx
-    sar rax, S3L_SHIFT
-    mov r11, rax
-
-    movsxd rax, dword [rsi + 1 * 4]
-    imul rax, r8
-    movsxd rcx, dword [rsi + 5 * 4]
-    imul rcx, r9
-    add rax, rcx
-    movsxd rcx, dword [rsi + 9 * 4]
-    imul rcx, r10
-    add rax, rcx
-    sar rax, S3L_SHIFT
-    mov r12, rax
-
-    movsxd rax, dword [rsi + 2 * 4]
-    imul rax, r8
-    movsxd rcx, dword [rsi + 6 * 4]
-    imul rcx, r9
-    add rax, rcx
-    movsxd rcx, dword [rsi + 10 * 4]
-    imul rcx, r10
-    add rax, rcx
-    sar rax, S3L_SHIFT
-    mov r13, rax
-
-    movsxd rax, dword [rdx + 0]
-    imul rax, r11
-    movsxd rcx, dword [rdx + 4]
-    imul rcx, r12
-    add rax, rcx
-    movsxd rcx, dword [rdx + 8]
-    imul rcx, r13
-    add rax, rcx
-    sar rax, S3L_SHIFT
-
-    add rax, 1024
-    shr rax, 1
-    cmp rax, 0
-    jge .ok_min
-    xor eax, eax
-.ok_min:
-    imul rax, 176
-    sar rax, S3L_SHIFT
-    add eax, 80
-    cmp eax, 256
-    jle .done
-    mov eax, 256
-.done:
-    ret
-
+; s3l_calc_normal_light: Half-Lambert освещение по предвычисленной нормали (System V ABI)
+; Input:  RDI = normal (3 x dword), RSI = mat4 (16 x dword), RDX = light_dir (3 x dword)
+; Output: EAX = яркость (80..256)
+; Preserves: RBX, RBP, R12-R15 (не трогает стек и callee-saved регистры)
+; -----------------------------------------------------------------------------
 s3l_calc_normal_light:
-    movsxd r8, dword [rdi + 0]
-    movsxd r9, dword [rdi + 4]
-    movsxd r10, dword [rdi + 8]
+    movsxd r8,  dword [rdi + 0]     ; nx
+    movsxd r9,  dword [rdi + 4]     ; ny
+    movsxd r10, dword [rdi + 8]     ; nz
 
+    ; Вычисляем dot = N_rot · L без использования R12/R13:
+    ; Сначала N_rot.x * L.x
     movsxd rax, dword [rsi + 0 * 4]
     imul rax, r8
     movsxd rcx, dword [rsi + 4 * 4]
@@ -683,8 +627,11 @@ s3l_calc_normal_light:
     imul rcx, r10
     add rax, rcx
     sar rax, S3L_SHIFT
-    mov r11, rax
+    movsxd rcx, dword [rdx + 0]
+    imul rax, rcx
+    mov r11, rax                    ; r11 = N_rot.x * L.x
 
+    ; Прибавляем N_rot.y * L.y
     movsxd rax, dword [rsi + 1 * 4]
     imul rax, r8
     movsxd rcx, dword [rsi + 5 * 4]
@@ -694,8 +641,11 @@ s3l_calc_normal_light:
     imul rcx, r10
     add rax, rcx
     sar rax, S3L_SHIFT
-    mov r12, rax
+    movsxd rcx, dword [rdx + 4]
+    imul rax, rcx
+    add r11, rax                    ; r11 += N_rot.y * L.y
 
+    ; Прибавляем N_rot.z * L.z
     movsxd rax, dword [rsi + 2 * 4]
     imul rax, r8
     movsxd rcx, dword [rsi + 6 * 4]
@@ -705,22 +655,16 @@ s3l_calc_normal_light:
     imul rcx, r10
     add rax, rcx
     sar rax, S3L_SHIFT
-    mov r13, rax
-
-    movsxd rax, dword [rdx + 0]
-    imul rax, r11
-    movsxd rcx, dword [rdx + 4]
-    imul rcx, r12
-    add rax, rcx
     movsxd rcx, dword [rdx + 8]
-    imul rcx, r13
-    add rax, rcx
+    imul rax, rcx
+    add rax, r11                    ; rax = полный dot product
     sar rax, S3L_SHIFT
 
-    add rax, 1024
-    shr rax, 1
-    cmp rax, 0
-    jge .ok_min
+    ; Half-Lambert: ((dot + 1024) >> 1) со знаковым сдвигом sar
+    add rax, S3L_ONE
+    sar rax, 1
+    test rax, rax
+    jns .ok_min
     xor eax, eax
 .ok_min:
     imul rax, 176
